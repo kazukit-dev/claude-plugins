@@ -3,8 +3,8 @@
   "owner": { "name": "kazukit" },
   "plugins": [
     {
-      "name": "human-verify-queue",
-      "source": "./human-verify-queue",
+      "name": "needs-you",
+      "source": "./needs-you",
       "description": "人間の判断を待つ項目を、任せた順にプロンプトの上に出し、そこから答えられるようにする"
     }
   ]

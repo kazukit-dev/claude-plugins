@@ -14,29 +14,35 @@ const LINE = '#625e5a'
 type Row = { d: Decision; n: number }
 
 const dirAtom = atom(
-  { plugin: 'human-verify-queue', key: 'dir' } as const,
+  { plugin: 'needs-you', key: 'dir' } as const,
   null,
 )
 const decisionsAtom = atom(
-  { plugin: 'human-verify-queue', key: 'decisions' } as const,
+  { plugin: 'needs-you', key: 'decisions' } as const,
   [],
   { shape: 'decisions-2' },
 )
 const expandedAtom = atom(
-  { plugin: 'human-verify-queue', key: 'expanded' } as const,
+  { plugin: 'needs-you', key: 'expanded' } as const,
   [],
   { shape: 'expanded-1' },
 )
 const answeredAtom = atom(
-  { plugin: 'human-verify-queue', key: 'answered' } as const,
+  { plugin: 'needs-you', key: 'answered' } as const,
   [],
   { shape: 'answered-1' },
 )
 
 const summaryAtom = atom(
-  { plugin: 'human-verify-queue', key: 'summary' } as const,
+  { plugin: 'needs-you', key: 'summary' } as const,
   { running: 0, done: 0 },
   { shape: 'summary-1' },
+)
+
+const pendingAtom = atom(
+  { plugin: 'needs-you', key: 'pending' } as const,
+  [],
+  { shape: 'pending-1' },
 )
 
 const keyOf = (d: Decision): string => `${d.name}\n${d.waiting}`
@@ -46,6 +52,20 @@ async function lines($: EngineInterface, path: string): Promise<string[]> {
 }
 
 type Scan = { decisions: Decision[]; summary: Summary }
+
+const HUB = 'orchestrator'
+
+function parse(name: string, task: string, rows: string[]): Decision[] {
+  return rows.filter(Boolean).map(line => {
+    const [waiting = '', ...context] = line.split('\t')
+    return {
+      name,
+      task,
+      waiting: waiting.trim(),
+      context: context.join(' ').trim(),
+    }
+  })
+}
 
 async function scan($: EngineInterface, dir: string): Promise<Scan> {
   const entries = await $.fs.list(dir)
@@ -57,7 +77,9 @@ async function scan($: EngineInterface, dir: string): Promise<Scan> {
         .sort((a, b) => a.mtimeMs - b.mtimeMs)
         .map(entry => entry.name.slice(0, -'.md'.length))
 
-  const decisions: Decision[] = []
+  const decisions: Decision[] = names.has('decisions')
+    ? parse(HUB, 'オーケストレータ', await lines($, `${dir}/decisions`))
+    : []
   const summary: Summary = { running: 0, done: 0 }
   for (const name of order) {
     if (names.has(`${name}.result`)) {
@@ -69,24 +91,20 @@ async function scan($: EngineInterface, dir: string): Promise<Scan> {
     const heading = names.has(`${name}.md`)
       ? ((await lines($, `${dir}/${name}.md`))[0] ?? '').replace(/^#*\s*/, '')
       : ''
-    const waitings = (await lines($, `${dir}/${name}.status`))
-      .slice(1)
-      .filter(Boolean)
-    for (const line of waitings) {
-      const [waiting = '', ...context] = line.split('\t')
-      decisions.push({
-        name,
-        task: heading || name,
-        waiting: waiting.trim(),
-        context: context.join(' ').trim(),
-      })
-    }
+    const rows = (await lines($, `${dir}/${name}.status`)).slice(1)
+    decisions.push(...parse(name, heading || name, rows))
   }
 
   return { decisions, summary }
 }
 
 async function refresh($: EngineInterface): Promise<void> {
+  const pending = await read($, pendingAtom)
+  if (pending.length > 0) {
+    await update($, pendingAtom, () => [])
+    for (const text of pending) void $.prompt.submit({ text })
+  }
+
   const dir = await read($, dirAtom)
   if (dir === null) return
 
@@ -130,14 +148,18 @@ async function send(
   if (dir === null || first === undefined) return '送る答えがありません'
 
   const name = first.decision.name
-  const block = (await $.fs.read(`${dir}/${name}.block`)).trim()
   const message = `判断への答え: ${answers
     .map(a => `「${a.decision.waiting}」→ ${a.text}`)
     .join(' / ')}`
-  const sent = await $.process.run(['rex', 'send', '-b', block, message])
-  if (sent.exitCode !== 0) return `送れませんでした: ${sent.stderr.trim()}`
-  await $.clock.sleep(1000)
-  await $.process.run(['rex', 'send', '-b', block, '\r'])
+  if (name === HUB) {
+    await update($, pendingAtom, list => [...list, message])
+  } else {
+    const block = (await $.fs.read(`${dir}/${name}.block`)).trim()
+    const sent = await $.process.run(['rex', 'send', '-b', block, message])
+    if (sent.exitCode !== 0) return `送れませんでした: ${sent.stderr.trim()}`
+    await $.clock.sleep(1000)
+    await $.process.run(['rex', 'send', '-b', block, '\r'])
+  }
 
   const keys = answers.map(a => keyOf(a.decision))
   await update($, answeredAtom, list => [...list, ...keys])

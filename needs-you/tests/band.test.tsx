@@ -1,7 +1,7 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const BAND = {
-  plugin: 'human-verify-queue',
+  plugin: 'needs-you',
   component: 'AbovePrompt',
   props: {
     hasSurvey: false,
@@ -133,4 +133,51 @@ test('判断をタスクの順に描き、タスクを押すとまとめて答�
     '/answer ui\n- D-12：再認証の要否 → \n- D-13：文言 → ',
   ])
   await ui.unmount()
+})
+
+test('オーケストレータの判断を先頭に出し、答えをこのセッションに送る', async ($, on) => {
+  const files: Record<string, string> = {
+    ...FILES,
+    [`${DIR}/decisions`]: 'マージの順番\tapi を先に入れると ui の CI が通る\n',
+  }
+  const submitted: string[] = []
+  const clock = mock.clock(on)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'answer' } }))
+  on('tool.call', () => ({ result: { stdout: DIR } }))
+  on('fs.list', () => ({
+    value: Object.keys(files).map(path => ({
+      name: path.slice(DIR.length + 1),
+      kind: 'file',
+      size: 1,
+      mtimeMs: 0,
+      isLink: false,
+    })),
+  }))
+  on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+
+    return { text: e.text }
+  })
+  on('ui.toast', () => ({ value: undefined }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const groups = await ui.findAll({ type: 'Text', text: /オーケストレータ|APIレビュー/ })
+  expect(groups.map(g => g.text)).toEqual(['オーケストレータ', 'APIレビュー'])
+  await ui.unmount()
+
+  const ran = await $.command.run({
+    command: 'answer',
+    args: '1 api を先に',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
+  })
+  expect(ran.text).toContain('orchestrator に送りました')
+  expect(submitted).toEqual([])
+  await clock.advance(3000)
+  expect(submitted).toEqual(['判断への答え: 「マージの順番」→ api を先に'])
 })

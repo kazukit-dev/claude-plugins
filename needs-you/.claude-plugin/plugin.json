@@ -1,5 +1,5 @@
 {
-  "name": "human-verify-queue",
+  "name": "needs-you",
   "version": "0.1.0",
   "description": "orchestrator スキルの子エージェントが人間に求めている判断を、任せた順にプロンプトの上に出す",
   "types": "./types/index.d.ts"
