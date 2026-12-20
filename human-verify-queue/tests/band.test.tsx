@@ -25,6 +25,40 @@ const FILES: Record<string, string> = {
   [`${DIR}/ui.block`]: 'block:ui\n',
 }
 
+test('判断がなくても、作業中のタスクがあれば1行出す', async ($, on) => {
+  const files: Record<string, string> = {
+    [`${DIR}/order`]: 'a\nb\n',
+    [`${DIR}/a.md`]: '# A\n',
+    [`${DIR}/a.status`]: '実装中\n',
+    [`${DIR}/b.md`]: '# B\n',
+    [`${DIR}/b.result`]: 'https://example.com/pr/1\n',
+  }
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'answer' } }))
+  on('tool.call', () => ({ result: { stdout: DIR } }))
+  on('fs.list', () => ({
+    value: Object.keys(files).map(path => ({
+      name: path.slice(DIR.length + 1),
+      kind: 'file',
+      size: 1,
+      mtimeMs: 0,
+      isLink: false,
+    })),
+  }))
+  on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /判断待ちなし/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /作業中/ }))?.text).toBe(
+    '1タスク作業中',
+  )
+  expect((await ui.find({ type: 'Text', text: /完了/ }))?.text).toBe('1完了')
+  await ui.unmount()
+})
+
 test('判断をタスクの順に描き、タスクを押すとまとめて答える下書きが入る', async ($, on) => {
   const filled: string[] = []
   on('session.start', (_, e) => ({ cwd: e.cwd }))

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Decision } from '../types'
+import type { Decision, Summary } from '../types'
 
 const DIR = /\/[^\s"'`]*\/orchestrator\.[A-Za-z0-9]{6}(?![A-Za-z0-9])/
 const SHOWN = 8
@@ -33,13 +33,21 @@ const answeredAtom = atom(
   { shape: 'answered-1' },
 )
 
+const summaryAtom = atom(
+  { plugin: 'human-verify-queue', key: 'summary' } as const,
+  { running: 0, done: 0 },
+  { shape: 'summary-1' },
+)
+
 const keyOf = (d: Decision): string => `${d.name}\n${d.waiting}`
 
 async function lines($: EngineInterface, path: string): Promise<string[]> {
   return (await $.fs.read(path)).split('\n').map(line => line.trim())
 }
 
-async function scan($: EngineInterface, dir: string): Promise<Decision[]> {
+type Scan = { decisions: Decision[]; summary: Summary }
+
+async function scan($: EngineInterface, dir: string): Promise<Scan> {
   const entries = await $.fs.list(dir)
   const names = new Set(entries.map(entry => entry.name))
   const order = names.has('order')
@@ -50,8 +58,14 @@ async function scan($: EngineInterface, dir: string): Promise<Decision[]> {
         .map(entry => entry.name.slice(0, -'.md'.length))
 
   const decisions: Decision[] = []
+  const summary: Summary = { running: 0, done: 0 }
   for (const name of order) {
-    if (names.has(`${name}.result`) || !names.has(`${name}.status`)) continue
+    if (names.has(`${name}.result`)) {
+      summary.done += 1
+      continue
+    }
+    summary.running += 1
+    if (!names.has(`${name}.status`)) continue
     const heading = names.has(`${name}.md`)
       ? ((await lines($, `${dir}/${name}.md`))[0] ?? '').replace(/^#*\s*/, '')
       : ''
@@ -69,14 +83,17 @@ async function scan($: EngineInterface, dir: string): Promise<Decision[]> {
     }
   }
 
-  return decisions
+  return { decisions, summary }
 }
 
 async function refresh($: EngineInterface): Promise<void> {
   const dir = await read($, dirAtom)
   if (dir === null) return
 
-  const found = await scan($, dir).catch(() => [])
+  const scanned = await scan($, dir).catch(() => null)
+  if (scanned === null) return
+  await update($, summaryAtom, () => scanned.summary)
+  const found = scanned.decisions
   const live = new Set(found.map(keyOf))
   const answered = (await read($, answeredAtom)).filter(key => live.has(key))
   await update($, answeredAtom, () => answered)
@@ -107,7 +124,7 @@ async function send(
   const sent = await $.process.run(['rex', 'send', '-b', block, message])
   if (sent.exitCode !== 0) return `送れませんでした: ${sent.stderr.trim()}`
   await $.clock.sleep(1000)
-  await $.process.run(['rex', 'send-key', '-b', block, 'enter'])
+  await $.process.run(['rex', 'send', '-b', block, '\r'])
 
   const keys = answers.map(a => keyOf(a.decision))
   await update($, answeredAtom, list => [...list, ...keys])
@@ -190,9 +207,30 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const decisions = await read($, decisionsAtom)
-    if (e.props.hasSurvey || decisions.length === 0) return next(e)
+    if (e.props.hasSurvey) return next(e)
 
     const { Box, Button, Text } = $.ui.resolve(e)
+
+    if (decisions.length === 0) {
+      const { running, done } = await read($, summaryAtom)
+      if (running + done === 0) return next(e)
+
+      return (
+        <Box flexDirection="row" gap={1} paddingX={1}>
+          <Text color={TASK}>◆ 判断待ちなし</Text>
+          <Text color={LINE}>·</Text>
+          <Text color={MUTED}>
+            {running > 0 ? `${running}タスク作業中` : 'すべて完了'}
+          </Text>
+          {running > 0 && done > 0 && (
+            <>
+              <Text color={LINE}>·</Text>
+              <Text color={MUTED}>{done}完了</Text>
+            </>
+          )}
+        </Box>
+      )
+    }
     const expanded = await read($, expandedAtom)
     const digits = String(decisions.length).length
     const groups: { name: string; task: string; rows: Row[] }[] = []

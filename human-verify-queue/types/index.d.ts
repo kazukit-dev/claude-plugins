@@ -5,6 +5,8 @@ export type Decision = {
   context: string;
 };
 
+export type Summary = { running: number; done: number };
+
 declare module "claude-code" {
   interface PluginState {
     "human-verify-queue": {
@@ -12,6 +14,7 @@ declare module "claude-code" {
       decisions: Shaped<Decision[]>;
       answered: Shaped<string[]>;
       expanded: Shaped<string[]>;
+      summary: Shaped<Summary>;
     };
   }
 }
