@@ -4,6 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Decision, Summary } from '../types'
 
 const DIR = /\/[^\s"'`]*\/orchestrator\.[A-Za-z0-9]{6}(?![A-Za-z0-9])/
+const CREATE = /\bmktemp\b[^\n]*orchestrator\.XXXXXX/
 const SHOWN = 8
 const ALERT = '#ff9e3b'
 const ACCENT = '#e6c384'
@@ -229,8 +230,8 @@ export const register: Register = on => {
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const ran = await next(e)
     try {
-      const text = `${e.command}\n${JSON.stringify(ran.result ?? '')}`
-      const found = text.match(DIR)
+      if (!CREATE.test(e.command)) return ran
+      const found = JSON.stringify(ran.result ?? '').match(DIR)
       if (found !== null && found[0] !== (await read($, dirAtom))) {
         await update($, dirAtom, () => found[0])
         await refresh($)

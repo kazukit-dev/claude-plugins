@@ -15,6 +15,7 @@ const BAND = {
 } as const
 
 const DIR = '/tmp/orchestrator.abc123'
+const CREATE = 'dir=$(mktemp -d "${TMPDIR:-/tmp}/orchestrator.XXXXXX"); echo "$dir"'
 const FILES: Record<string, string> = {
   [`${DIR}/order`]: 'review\nui\n',
   [`${DIR}/review.md`]: '# APIレビュー\n',
@@ -48,7 +49,7 @@ test('判断がなくても、作業中のタスクがあれば1行出す', asyn
   on('fs.read', (_, e) => ({ value: files[e.path] ?? '' }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.tool.call({ tool: 'Bash', command: CREATE })
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /判断待ちなし/ })).toBeDefined()
@@ -80,13 +81,13 @@ test('作業用フォルダが消えたら、帯を消す', async ($, on) => {
   on('fs.read', (_, e) => ({ value: FILES[e.path] ?? '' }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.tool.call({ tool: 'Bash', command: CREATE })
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await ui.find({ type: 'Text', text: /判断待ち/ })).toBeDefined()
 
   gone = true
   stdout = '/tmp/orchestrator.zzz999'
-  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.tool.call({ tool: 'Bash', command: CREATE })
   expect(await ui.find({ type: 'Text', text: /判断待ち/ })).toBeUndefined()
   await ui.unmount()
 })
@@ -113,7 +114,7 @@ test('判断をタスクの順に描き、タスクを押すとまとめて答�
   })
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.tool.call({ tool: 'Bash', command: CREATE })
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...BAND, surface })
@@ -163,7 +164,7 @@ test('オーケストレータの判断を先頭に出し、答えをこのセ�
   on('ui.toast', () => ({ value: undefined }))
 
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  await $.tool.call({ tool: 'Bash', command: CREATE })
 
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   const groups = await ui.findAll({ type: 'Text', text: /オーケストレータ|APIレビュー/ })
@@ -180,4 +181,27 @@ test('オーケストレータの判断を先頭に出し、答えをこのセ�
   expect(submitted).toEqual([])
   await clock.advance(3000)
   expect(submitted).toEqual(['判断への答え: 「マージの順番」→ api を先に'])
+})
+
+test('ほかのコマンドの出力に出た作業用フォルダは見に行かない', async ($, on) => {
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'answer' } }))
+  on('tool.call', () => ({ result: { stdout: DIR } }))
+  on('fs.list', () => ({
+    value: Object.keys(FILES).map(path => ({
+      name: path.slice(DIR.length + 1),
+      kind: 'file',
+      size: 1,
+      mtimeMs: 0,
+      isLink: false,
+    })),
+  }))
+  on('fs.read', (_, e) => ({ value: FILES[e.path] ?? '' }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: `ls ${DIR}` })
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /判断待ち/ })).toBeUndefined()
+  await ui.unmount()
 })
