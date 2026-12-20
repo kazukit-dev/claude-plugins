@@ -1,0 +1,70 @@
+import { expect, test } from 'claude-code/testing'
+
+const BAND = {
+  plugin: 'human-verify-queue',
+  component: 'AbovePrompt',
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 12,
+    bodyColumns: 80,
+    scroll: { offset: 0, bodyRows: 12 },
+    view: {},
+  },
+} as const
+
+const DIR = '/tmp/orchestrator.abc123'
+const FILES: Record<string, string> = {
+  [`${DIR}/order`]: 'review\nui\n',
+  [`${DIR}/review.md`]: '# APIレビュー\n',
+  [`${DIR}/review.status`]: '判断待ち\nセキュリティを含めるか\n',
+  [`${DIR}/ui.md`]: '# ログイン画面\n',
+  [`${DIR}/ui.status`]:
+    '判断待ち\nD-12：再認証の要否\t決済の前に求めるか。推奨: 求める\nD-13：文言\n',
+  [`${DIR}/ui.block`]: 'block:ui\n',
+}
+
+test('判断をタスクの順に描き、タスクを押すとまとめて答える下書きが入る', async ($, on) => {
+  const filled: string[] = []
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'answer' } }))
+  on('tool.call', () => ({ result: { stdout: DIR } }))
+  on('fs.list', () => ({
+    value: Object.keys(FILES).map(path => ({
+      name: path.slice(DIR.length + 1),
+      kind: 'file',
+      size: 1,
+      mtimeMs: 0,
+      isLink: false,
+    })),
+  }))
+  on('fs.read', (_, e) => ({ value: FILES[e.path] ?? '' }))
+  on('prompt.fill', (_, e) => {
+    filled.push(e.text)
+
+    return { isFilled: true, text: e.text, cursor: e.text.length }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface })
+    expect((await ui.find({ type: 'Text', text: /3件/ }))?.text).toContain('3件')
+    expect(await ui.find({ type: 'Button', text: /D-13/ })).toBeDefined()
+    await ui.unmount()
+  }
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /推奨: 求める/ })).toBeUndefined()
+  await ui.press({ key: 'toggle\nui\nD-12：再認証の要否' })
+  expect(
+    (await ui.find({ type: 'Text', text: /推奨: 求める/ }))?.text,
+  ).toBe('決済の前に求めるか。推奨: 求める')
+  await ui.press({ key: 'task\nui' })
+  expect(filled).toEqual([
+    '/answer ui\n- D-12：再認証の要否 → \n- D-13：文言 → ',
+  ])
+  await ui.unmount()
+})
