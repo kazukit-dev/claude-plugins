@@ -90,6 +90,19 @@ async function refresh($: EngineInterface): Promise<void> {
   const dir = await read($, dirAtom)
   if (dir === null) return
 
+  const exists = await $.fs.list(dir).then(
+    () => true,
+    () => false,
+  )
+  if (!exists) {
+    await update($, dirAtom, () => null)
+    await update($, decisionsAtom, () => [])
+    await update($, summaryAtom, () => ({ running: 0, done: 0 }))
+    await update($, answeredAtom, () => [])
+    await update($, expandedAtom, () => [])
+    return
+  }
+
   const scanned = await scan($, dir).catch(() => null)
   if (scanned === null) return
   await update($, summaryAtom, () => scanned.summary)

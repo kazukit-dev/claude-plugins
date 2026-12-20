@@ -59,6 +59,38 @@ test('判断がなくても、作業中のタスクがあれば1行出す', asyn
   await ui.unmount()
 })
 
+test('作業用フォルダが消えたら、帯を消す', async ($, on) => {
+  let gone = false
+  let stdout = DIR
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'answer' } }))
+  on('tool.call', () => ({ result: { stdout } }))
+  on('fs.list', () => {
+    if (gone) throw new Error('ENOENT')
+    return {
+      value: Object.keys(FILES).map(path => ({
+        name: path.slice(DIR.length + 1),
+        kind: 'file',
+        size: 1,
+        mtimeMs: 0,
+        isLink: false,
+      })),
+    }
+  })
+  on('fs.read', (_, e) => ({ value: FILES[e.path] ?? '' }))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /判断待ち/ })).toBeDefined()
+
+  gone = true
+  stdout = '/tmp/orchestrator.zzz999'
+  await $.tool.call({ tool: 'Bash', command: 'ls' })
+  expect(await ui.find({ type: 'Text', text: /判断待ち/ })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('判断をタスクの順に描き、タスクを押すとまとめて答える下書きが入る', async ($, on) => {
   const filled: string[] = []
   on('session.start', (_, e) => ({ cwd: e.cwd }))
