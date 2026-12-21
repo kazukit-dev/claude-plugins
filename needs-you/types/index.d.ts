@@ -5,6 +5,11 @@ export type Decision = {
   context: string;
 };
 
+export type Asked = {
+  lastId: number;
+  decisions: (Decision & { id: string; reply?: string })[];
+};
+
 export type Summary = { running: number; done: number };
 
 declare module "claude-code" {
@@ -16,6 +21,12 @@ declare module "claude-code" {
       expanded: Shaped<string[]>;
       summary: Shaped<Summary>;
       pending: Shaped<string[]>;
+      asked: Shaped<Asked>;
+    };
+  }
+  interface McpToolInputs {
+    "mcp__needs-you__set_decisions": {
+      decisions: { waiting: string; context: string }[];
     };
   }
 }
