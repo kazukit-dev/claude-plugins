@@ -12,6 +12,67 @@ export type Asked = {
 
 export type Summary = { running: number; done: number };
 
+export type BoardIssue = {
+  number: number;
+  text: string;
+  isChecked: boolean;
+  detail: string;
+};
+
+export type BoardActivity = { at: string; msg: string };
+
+export type BoardPr = {
+  number: number;
+  state: string;
+  ci: "pass" | "fail" | "running" | "-";
+};
+
+export type BoardPrs = {
+  dir: string | null;
+  fetchedAt: number | null;
+  byName: Record<string, BoardPr>;
+};
+
+export type BoardAgent = {
+  name: string;
+  state: "needs" | "blocked" | "working" | "done";
+  stage: string;
+  waiting: string;
+  pr?: BoardPr;
+  issues: BoardIssue[];
+  activity: BoardActivity[];
+};
+
+export type BoardChat = { at: string; from: string; to: string; msg: string };
+
+export type Board = {
+  project: string;
+  order: string[];
+  agents: BoardAgent[];
+  counts: { working: number; needs: number; done: number };
+  chat: BoardChat[];
+};
+
+export type BoardChatPage = { dir: string | null; offset: number; seen: number };
+
+export type BoardProbe = { state: string; log: BoardActivity[] };
+
+export type BoardProbes = {
+  dir: string | null;
+  byName: Record<string, BoardProbe>;
+};
+
+export type BoardProject = {
+  dir: string;
+  top: string | null;
+  name: string;
+  zone: number;
+};
+
+export type BoardSent = { dir: string | null; keys: string[] };
+
+export type BoardIssueOpen = { dir: string | null; keys: string[] };
+
 declare module "claude-code" {
   interface PluginState {
     "needs-you": {
@@ -22,6 +83,13 @@ declare module "claude-code" {
       summary: Shaped<Summary>;
       pending: Shaped<string[]>;
       asked: Shaped<Asked>;
+      board: Shaped<Board | null>;
+      probes: Shaped<BoardProbes>;
+      prs: Shaped<BoardPrs>;
+      project: Shaped<BoardProject | null>;
+      sent: Shaped<BoardSent>;
+      chatPage: Shaped<BoardChatPage>;
+      issueOpen: Shaped<BoardIssueOpen>;
     };
   }
   interface McpToolInputs {

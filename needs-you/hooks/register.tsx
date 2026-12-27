@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { Asked, Decision, Summary } from '../types'
+import { BOARD_PANE, BOARD_TITLE, drawBoard, refreshBoard } from './board'
 
 const DIR = /\/[^\s"'`]*\/orchestrator\.[A-Za-z0-9]{6}(?![A-Za-z0-9])/
 const CREATE = /\bmktemp\b[^\n]*orchestrator\.XXXXXX/
@@ -197,6 +198,22 @@ async function refresh($: EngineInterface): Promise<void> {
   await update($, decisionsAtom, () => decisions)
 }
 
+async function tickBoard($: EngineInterface): Promise<void> {
+  await refreshBoard($, await read($, dirAtom))
+}
+
+async function resolvePath($: EngineInterface, given: string): Promise<string> {
+  const trimmed = given.length > 1 ? given.replace(/\/+$/, '') : given
+  if (trimmed === '~' || trimmed.startsWith('~/')) {
+    const home = (await $.env.get('HOME')) ?? ''
+
+    return home + trimmed.slice(1)
+  }
+  if (trimmed.startsWith('/')) return trimmed
+
+  return `${await $.session.cwd()}/${trimmed}`
+}
+
 async function listed($: EngineInterface): Promise<Listed> {
   const decisions = await read($, decisionsAtom)
   const asked = await read($, askedAtom)
@@ -341,9 +358,15 @@ export const register: Register = on => {
       description:
         '判断待ちに答える: /answer <番号か ID> <答え>。まとめて答えるときは、帯の「まとめて答える」を選ぶ',
     })
+    await $.command.register({
+      name: 'board',
+      description:
+        'orchestrator の状況表をペインで開く。/board <dir> で作業用フォルダを指定できる',
+      argumentHint: '[dir]',
+    })
     let isSending = false
     $.clock.every(3000, () => {
-      void refresh($)
+      void refresh($).finally(() => tickBoard($))
       if (isSending) return
       isSending = true
       void sendReplies($).finally(() => {
@@ -386,6 +409,33 @@ export const register: Register = on => {
   on('command.run', { command: 'answer' }, async ($, e) => ({
     text: await answer($, e.args),
   }))
+
+  on('command.run', { command: 'board' }, async ($, e) => {
+    const given = e.args.trim()
+    if (given !== '') {
+      const path = await resolvePath($, given)
+      const exists = await $.fs.list(path).then(
+        () => true,
+        () => false,
+      )
+      if (!exists) return { text: `${given} が見つかりません` }
+      await update($, dirAtom, () => path)
+      await refresh($)
+    }
+    if ((await read($, dirAtom)) === null) {
+      return {
+        text: '仲介役の作業用フォルダが見つかりません。/board <dir> で指定できます',
+      }
+    }
+    await $.ui.open({ id: BOARD_PANE, title: BOARD_TITLE })
+    void tickBoard($)
+
+    return { text: '状況表を開きました' }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: BOARD_PANE }, async ($, e) =>
+    drawBoard($, e, await read($, dirAtom)),
+  )
 
   on(
     'tool.call',
@@ -462,6 +512,10 @@ export const register: Register = on => {
       if (found !== null && found[0] !== (await read($, dirAtom))) {
         await update($, dirAtom, () => found[0])
         await refresh($)
+        await $.ui
+          .open({ id: BOARD_PANE, title: BOARD_TITLE })
+          .catch(() => undefined)
+        void tickBoard($)
       }
     } catch {}
 

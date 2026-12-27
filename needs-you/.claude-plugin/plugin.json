@@ -1,6 +1,6 @@
 {
   "name": "needs-you",
-  "version": "0.2.0",
-  "description": "Claude や orchestrator スキルの子エージェントが人間に求めている判断をプロンプトの上に出し、/answer で答えられるようにする",
+  "version": "0.3.0",
+  "description": "Claude や orchestrator スキルの子エージェントが人間に求めている判断をプロンプトの上に出し、/answer で答えられるようにする。orchestrator の状況表をペインに出す",
   "types": "./types/index.d.ts"
 }
