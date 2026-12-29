@@ -22,6 +22,8 @@ const PR_INTERVAL_MS = 30000
 const ACTIVITY_SHOWN = 3
 const MAIN_BRANCH = 'main'
 const MAIN = `refs/heads/${MAIN_BRANCH}`
+const ORIGIN_TRUNK = `origin/${MAIN_BRANCH}`
+const ORIGIN_MAIN = `refs/remotes/${ORIGIN_TRUNK}`
 const COMMITS_SHOWN = 5
 const TRUNK_DEPTH = 500
 const TIMEOUT_MS = { rex: 3000, git: 5000, gh: 10000, date: 3000 } as const
@@ -70,8 +72,8 @@ const sentAtom = atom(
 )
 const treeAtom = atom(
   { plugin: 'needs-you', key: 'tree' } as const,
-  { dir: null, main: null, forks: [] },
-  { shape: 'tree-1' },
+  { dir: null, main: null, trunk: null, forks: [] },
+  { shape: 'tree-2' },
 )
 const issueOpenAtom = atom(
   { plugin: 'needs-you', key: 'issueOpen' } as const,
@@ -287,6 +289,7 @@ type Git = (...args: string[]) => Promise<string | null>
 
 async function forkPoint(
   git: Git,
+  trunkRef: string,
   mainline: Mainline,
   base: string,
 ): Promise<Omit<BoardFork, 'branches'> | null> {
@@ -294,7 +297,7 @@ async function forkPoint(
   const merged = (
     on === -1
       ? rowsOf(
-          (await git('rev-list', '--first-parent', '--ancestry-path', '--reverse', `${base}..${MAIN}`)) ?? '',
+          (await git('rev-list', '--first-parent', '--ancestry-path', '--reverse', `${base}..${trunkRef}`)) ?? '',
         )[0]
       : base
   )?.trim()
@@ -315,12 +318,20 @@ async function readTree(
   const top = project.top
   if (top === null) return
   const git: Git = (...args) => run($, ['git', '-C', top, ...args], TIMEOUT_MS.git)
+  const before = await read($, treeAtom)
+  const counts = await git('rev-list', '--left-right', '--count', `${MAIN}...${ORIGIN_MAIN}`)
+  const [mainOnly, originOnly] = (counts ?? '').trim().split('\t').map(Number)
+  const isBehind =
+    counts === null
+      ? before.dir === dir && before.trunk === ORIGIN_TRUNK
+      : mainOnly === 0 && (originOnly ?? 0) > 0
+  const trunkRef = isBehind ? ORIGIN_MAIN : MAIN
   const log = await git(
     'log',
     '--first-parent',
     `--max-count=${TRUNK_DEPTH}`,
     '--format=%H%x09%h%x09%s',
-    MAIN,
+    trunkRef,
   )
   if (log === null) return
   const mainline: Mainline = rowsOf(log).flatMap(row => {
@@ -329,7 +340,6 @@ async function readTree(
 
     return full === '' || commit === null ? [] : [{ full, commit }]
   })
-  const before = await read($, treeAtom)
   const known = new Map(
     (before.dir === dir ? before.forks : [])
       .flatMap(fork => fork.branches)
@@ -340,14 +350,14 @@ async function readTree(
     const branch = await branchOf($, project, name)
     if (branch === MAIN_BRANCH) continue
     const ref = `refs/heads/${branch}`
-    const base = (await git('merge-base', MAIN, ref))?.trim()
+    const base = (await git('merge-base', trunkRef, ref))?.trim()
     if (!base) continue
-    const ahead = (await git('rev-list', '--count', `${MAIN}..${ref}`))?.trim()
+    const ahead = (await git('rev-list', '--count', `${trunkRef}..${ref}`))?.trim()
     const commits = await git(
       'log',
       `--max-count=${COMMITS_SHOWN}`,
       '--format=%h%x09%s',
-      `${MAIN}..${ref}`,
+      `${trunkRef}..${ref}`,
     )
     const last = known.get(name)
     const found: BoardBranch | undefined =
@@ -357,7 +367,7 @@ async function readTree(
           : undefined
         : { name, branch, ahead: Number(ahead) || 0, commits: commitsOf(commits) }
     if (found === undefined) continue
-    const point = await forkPoint(git, mainline, base)
+    const point = await forkPoint(git, trunkRef, mainline, base)
     if (point === null) continue
     const key = point.at === null ? `-${point.base.hash}` : String(point.at)
     const fork = forks.get(key)
@@ -367,6 +377,7 @@ async function readTree(
   const tree: BoardTree = {
     dir,
     main: mainline[0]?.commit ?? null,
+    trunk: mainline.length === 0 ? null : isBehind ? ORIGIN_TRUNK : MAIN_BRANCH,
     forks: [...forks.values()].sort(
       (a, b) => (a.at ?? mainline.length) - (b.at ?? mainline.length),
     ),
@@ -694,7 +705,11 @@ function treeLines(tree: BoardTree, shown: Set<string>, budget: number): TreeLin
   if (tree.main === null || forks.length === 0) return []
   const lines: TreeLine[] = [
     {
-      parts: [trunk('● '), hashPart(tree.main), { text: '(main) ', color: GREEN, isBold: true }],
+      parts: [
+        trunk('● '),
+        hashPart(tree.main),
+        { text: `(${tree.trunk ?? MAIN_BRANCH}) `, color: GREEN, isBold: true },
+      ],
       subject: tree.main.subject,
     },
   ]
