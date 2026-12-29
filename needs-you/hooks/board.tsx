@@ -5,11 +5,14 @@ import type {
   Board,
   BoardActivity,
   BoardAgent,
-  BoardChat,
+  BoardBranch,
+  BoardCommit,
+  BoardFork,
   BoardIssue,
   BoardPr,
   BoardProbe,
   BoardProject,
+  BoardTree,
 } from '../types'
 
 export const BOARD_PANE = 'board'
@@ -17,9 +20,10 @@ export const BOARD_TITLE = '状況表'
 
 const PR_INTERVAL_MS = 30000
 const ACTIVITY_SHOWN = 3
-const CHAT_MAX_SHOWN = 8
-const OLDER = '▲ Older'
-const LATEST = '▼ Latest'
+const MAIN_BRANCH = 'main'
+const MAIN = `refs/heads/${MAIN_BRANCH}`
+const COMMITS_SHOWN = 5
+const TRUNK_DEPTH = 500
 const TIMEOUT_MS = { rex: 3000, git: 5000, gh: 10000, date: 3000 } as const
 
 const FG = '#c5c9c5'
@@ -32,9 +36,6 @@ const AQUA = '#8ea4a2'
 const YELLOW = '#c4b28a'
 const RED = '#c4746e'
 const GREEN = '#87a987'
-const VIOLET = '#9a8fbd'
-const ORANGE = '#b6927b'
-const PALETTE = [AQUA, GREEN, YELLOW, VIOLET, ORANGE]
 
 const ISSUE = /^\s*-\s\[([ xX])\]\s+(\S.*)$/
 const PR_URL = /https:\/\/github\.com\/[^ ]*\/pull\/[0-9]*/
@@ -45,7 +46,7 @@ const RUNNING = ['IN_PROGRESS', 'QUEUED', 'PENDING', 'EXPECTED']
 const RANK = { needs: 1, blocked: 1, working: 2, done: 3 } as const
 
 const boardAtom = atom({ plugin: 'needs-you', key: 'board' } as const, null, {
-  shape: 'board-4',
+  shape: 'board-5',
 })
 const probesAtom = atom(
   { plugin: 'needs-you', key: 'probes' } as const,
@@ -67,10 +68,10 @@ const sentAtom = atom(
   { dir: null, keys: [] },
   { shape: 'sent-1' },
 )
-const chatPageAtom = atom(
-  { plugin: 'needs-you', key: 'chatPage' } as const,
-  { dir: null, offset: 0, seen: 0 },
-  { shape: 'chat-page-1' },
+const treeAtom = atom(
+  { plugin: 'needs-you', key: 'tree' } as const,
+  { dir: null, main: null, forks: [] },
+  { shape: 'tree-1' },
 )
 const issueOpenAtom = atom(
   { plugin: 'needs-you', key: 'issueOpen' } as const,
@@ -96,9 +97,6 @@ const rowsOf = (text: string): string[] =>
 
 const widthOf = (text: string): number =>
   [...text].reduce((sum, ch) => sum + (WIDE.test(ch) ? 2 : 1), 0)
-
-const padTo = (text: string, width: number): string =>
-  text + ' '.repeat(Math.max(0, width - widthOf(text)))
 
 const issueKey = (name: string, number: number): string => `${name}\n${number}`
 
@@ -275,6 +273,109 @@ async function branchOf(
   return branch || fallback
 }
 
+function commitOf(row: string): BoardCommit | null {
+  const [hash = '', ...subject] = row.split('\t')
+
+  return hash === '' ? null : { hash, subject: plain(subject.join(' ')) }
+}
+
+const commitsOf = (text: string | null): BoardCommit[] =>
+  rowsOf(text ?? '').flatMap(row => commitOf(row) ?? [])
+
+type Mainline = { full: string; commit: BoardCommit }[]
+type Git = (...args: string[]) => Promise<string | null>
+
+async function forkPoint(
+  git: Git,
+  mainline: Mainline,
+  base: string,
+): Promise<Omit<BoardFork, 'branches'> | null> {
+  const on = mainline.findIndex(c => c.full === base)
+  const merged = (
+    on === -1
+      ? rowsOf(
+          (await git('rev-list', '--first-parent', '--ancestry-path', '--reverse', `${base}..${MAIN}`)) ?? '',
+        )[0]
+      : base
+  )?.trim()
+  const at = mainline.findIndex(c => c.full === merged)
+  const found = mainline[at]
+  if (found !== undefined) return { at, base: found.commit }
+  const commit = commitsOf(await git('log', '-1', '--format=%h%x09%s', base))[0]
+
+  return commit === undefined ? null : { at: null, base: commit }
+}
+
+async function readTree(
+  $: EngineInterface,
+  dir: string,
+  order: string[],
+  project: BoardProject,
+): Promise<void> {
+  const top = project.top
+  if (top === null) return
+  const git: Git = (...args) => run($, ['git', '-C', top, ...args], TIMEOUT_MS.git)
+  const log = await git(
+    'log',
+    '--first-parent',
+    `--max-count=${TRUNK_DEPTH}`,
+    '--format=%H%x09%h%x09%s',
+    MAIN,
+  )
+  if (log === null) return
+  const mainline: Mainline = rowsOf(log).flatMap(row => {
+    const [full = '', ...rest] = row.split('\t')
+    const commit = commitOf(rest.join('\t'))
+
+    return full === '' || commit === null ? [] : [{ full, commit }]
+  })
+  const before = await read($, treeAtom)
+  const known = new Map(
+    (before.dir === dir ? before.forks : [])
+      .flatMap(fork => fork.branches)
+      .map(branch => [branch.name, branch]),
+  )
+  const forks = new Map<string, BoardFork>()
+  for (const name of order) {
+    const branch = await branchOf($, project, name)
+    if (branch === MAIN_BRANCH) continue
+    const ref = `refs/heads/${branch}`
+    const base = (await git('merge-base', MAIN, ref))?.trim()
+    if (!base) continue
+    const ahead = (await git('rev-list', '--count', `${MAIN}..${ref}`))?.trim()
+    const commits = await git(
+      'log',
+      `--max-count=${COMMITS_SHOWN}`,
+      '--format=%h%x09%s',
+      `${MAIN}..${ref}`,
+    )
+    const last = known.get(name)
+    const found: BoardBranch | undefined =
+      ahead === undefined || commits === null
+        ? last?.branch === branch
+          ? last
+          : undefined
+        : { name, branch, ahead: Number(ahead) || 0, commits: commitsOf(commits) }
+    if (found === undefined) continue
+    const point = await forkPoint(git, mainline, base)
+    if (point === null) continue
+    const key = point.at === null ? `-${point.base.hash}` : String(point.at)
+    const fork = forks.get(key)
+    if (fork === undefined) forks.set(key, { ...point, branches: [found] })
+    else fork.branches.push(found)
+  }
+  const tree: BoardTree = {
+    dir,
+    main: mainline[0]?.commit ?? null,
+    forks: [...forks.values()].sort(
+      (a, b) => (a.at ?? mainline.length) - (b.at ?? mainline.length),
+    ),
+  }
+  if (JSON.stringify(before) !== JSON.stringify(tree)) {
+    await update($, treeAtom, () => tree)
+  }
+}
+
 async function fetchPrs(
   $: EngineInterface,
   dir: string,
@@ -392,23 +493,11 @@ async function scanBoard($: EngineInterface, dir: string): Promise<Board> {
   }
   agents.sort((a, b) => RANK[a.state] - RANK[b.state])
 
-  const chatText = (await readOr($, names, dir, 'chat')) ?? ''
-  const messages = rowsOf(chatText)
-    .map(row => row.split('\t'))
-    .filter(fields => fields.length >= 4)
-  const chat: BoardChat[] = messages.map(([at = '', from = '', to = '', ...msg]) => ({
-      at: plain(at),
-      from: plain(from),
-      to: plain(to),
-      msg: plain(msg.join(' ')),
-    }))
-
   return {
     project: project?.dir === dir ? project.name : '',
     order,
     agents,
     counts,
-    chat,
   }
 }
 
@@ -452,15 +541,6 @@ async function writeBoard($: EngineInterface, dir: string): Promise<void> {
   if (expanded.dir !== dir || openKeys.length !== expanded.keys.length) {
     await update($, issueOpenAtom, () => ({ dir, keys: openKeys }))
   }
-
-  const total = board.chat.length
-  const page = await read($, chatPageAtom)
-  if (page.dir === dir && page.seen === total) return
-  const offset =
-    page.dir === dir && page.offset > 0
-      ? Math.min(page.offset + total - page.seen, Math.max(0, total - 1))
-      : 0
-  await update($, chatPageAtom, () => ({ dir, offset, seen: total }))
 }
 
 async function toggleIssue(
@@ -478,21 +558,6 @@ async function toggleIssue(
   })
 }
 
-async function pageChat(
-  $: EngineInterface,
-  dir: string,
-  step: number | null,
-): Promise<void> {
-  const total = (await read($, boardAtom))?.chat.length ?? 0
-  await update($, chatPageAtom, page => {
-    const current = page.dir === dir ? page.offset : 0
-    const offset =
-      step === null ? 0 : Math.min(current + step, Math.max(0, total - step))
-
-    return { dir, offset, seen: total }
-  })
-}
-
 async function probeAll($: EngineInterface, dir: string): Promise<void> {
   const names = new Set(
     (await $.fs.list(dir).catch(() => [])).map(entry => entry.name),
@@ -504,6 +569,7 @@ async function probeAll($: EngineInterface, dir: string): Promise<void> {
     const block = (await readOr($, names, dir, `${name}.block`))?.trim()
     if (block) await probeAgent($, dir, project, name, block)
   }
+  await readTree($, dir, order, project)
   const now = await $.clock.now()
   const prs = await read($, prsAtom)
   const isDue =
@@ -563,6 +629,98 @@ async function sendIssue(
   }))
 }
 
+type TreePart = { text: string; color: string; isBold?: boolean }
+type TreeLine = { parts: TreePart[]; subject?: string }
+
+const trunk = (text: string): TreePart => ({ text, color: GREEN })
+const twig = (text: string): TreePart => ({ text, color: AQUA })
+const hashPart = (commit: BoardCommit): TreePart => ({ text: `${commit.hash} `, color: YELLOW })
+
+function branchLines(branch: BoardBranch): TreeLine[] {
+  const head: TreeLine = {
+    parts: [
+      trunk('│ '),
+      twig('╭─ '),
+      { text: branch.branch, color: AQUA, isBold: true },
+      ...(branch.branch === branch.name || branch.branch === `worktree-${branch.name}`
+        ? []
+        : [{ text: ` [${branch.name}]`, color: DIM }]),
+      twig(`  +${branch.ahead}`),
+    ],
+  }
+  const commits = branch.commits.map(commit => ({
+    parts: [trunk('│ '), twig('● '), hashPart(commit)],
+    subject: commit.subject,
+  }))
+  const rest = branch.ahead - branch.commits.length
+  const tail: TreeLine[] =
+    branch.commits.length === 0
+      ? [{ parts: [trunk('│ '), { text: '┊ まだコミットなし', color: DIM }] }]
+      : rest > 0
+        ? [{ parts: [trunk('│ '), twig(`┊ ほか ${rest} commits`)] }]
+        : []
+
+  return [head, ...commits, ...tail]
+}
+
+const omitted = (text: string): TreeLine => ({
+  parts: [trunk('┊ '), { text, color: DIM }],
+})
+
+function forkLines(fork: BoardFork, branches: BoardBranch[], skipped: number | null): TreeLine[] {
+  const gap =
+    skipped === null
+      ? [omitted('… それより前')]
+      : skipped > 0
+        ? [omitted(`… ${skipped} commits`)]
+        : []
+  const body = branches.flatMap((branch, i) => [
+    ...branchLines(branch),
+    ...(i < branches.length - 1 ? [{ parts: [trunk('├─'), twig('╯')] }] : []),
+  ])
+  const join: TreeLine =
+    fork.at === 0
+      ? { parts: [trunk('├─'), twig('╯')] }
+      : { parts: [trunk('●─'), twig('╯ '), hashPart(fork.base)], subject: fork.base.subject }
+
+  return [...gap, ...body, join]
+}
+
+function treeLines(tree: BoardTree, shown: Set<string>, budget: number): TreeLine[] {
+  const forks = tree.forks.flatMap(fork => {
+    const branches = fork.branches.filter(branch => shown.has(branch.name))
+    return branches.length === 0 ? [] : [{ fork, branches }]
+  })
+  if (tree.main === null || forks.length === 0) return []
+  const lines: TreeLine[] = [
+    {
+      parts: [trunk('● '), hashPart(tree.main), { text: '(main) ', color: GREEN, isBold: true }],
+      subject: tree.main.subject,
+    },
+  ]
+  let at = 0
+  for (const [i, { fork, branches }] of forks.entries()) {
+    const block = forkLines(fork, branches, fork.at === null ? null : fork.at - at - 1)
+    const left = forks.slice(i + 1).reduce((sum, f) => sum + f.branches.length, 0)
+    const room = budget - (left > 0 ? 1 : 0)
+    if (lines.length + block.length <= room) {
+      lines.push(...block)
+      at = fork.at ?? at
+      continue
+    }
+    if (i === 0) {
+      const kept = block.slice(0, Math.max(0, room - lines.length - 1))
+      lines.push(...kept, omitted(`以下 ${block.length - kept.length} 行は省略`))
+      if (left > 0) lines.push(omitted(`古い分岐の ${left} 本は省略`))
+    } else {
+      lines.push(omitted(`古い分岐の ${left + branches.length} 本は省略`))
+    }
+    break
+  }
+
+  return lines
+}
+
 const ICON = { working: '●', needs: '▲', blocked: '▲', done: '✓' } as const
 const ICON_COLOR = { working: YELLOW, needs: RED, blocked: RED, done: GREEN } as const
 const PR_COLOR: Record<string, string> = { open: YELLOW, merged: GREEN }
@@ -585,47 +743,14 @@ export async function drawBoard(
   const openAll = await read($, issueOpenAtom)
   const opened = new Set(openAll.dir === dir ? openAll.keys : [])
 
-  const colors = new Map<string, string>([['hub', BLUE]])
-  board.order.forEach((name, i) =>
-    colors.set(name, PALETTE[i % PALETTE.length] ?? FG),
-  )
-  const colorOf = (name: string) => colors.get(name) ?? FG
-  const page = await read($, chatPageAtom)
-  const offset = page.dir === dir ? page.offset : 0
-  const end = Math.max(0, board.chat.length - offset)
-  const { bodyRows } = e.props.scroll
-  const cap = Math.max(1, Math.min(CHAT_MAX_SHOWN, Math.floor(bodyRows / 3)))
-  const rowBudget = Math.max(1, Math.floor(bodyRows / 2) - 2)
-  const candidates = board.chat.slice(Math.max(0, end - cap), end)
-  const fromWidth = Math.max(0, ...candidates.map(line => widthOf(line.from)))
-  const toWidth = Math.max(0, ...candidates.map(line => widthOf(line.to)))
-  const msgColumns = Math.max(
-    1,
-    e.props.bodyColumns - 2 - (1 + 5 + 2 + fromWidth + 3 + toWidth + 1),
-  )
-  const chat: BoardChat[] = []
-  let chatRows = 0
-  for (const line of [...candidates].reverse()) {
-    const rows = Math.max(1, Math.ceil(widthOf(line.msg) / msgColumns))
-    if (chat.length > 0 && chatRows + rows > rowBudget) break
-    chat.unshift(line)
-    chatRows += rows
-  }
-  const hasOlder = end - chat.length > 0
-  const hasNewer = offset > 0
-  const chatCount = ` ${board.chat.length}件`
-  const newer = hasNewer ? `  ↓ ${offset}件新しい` : ''
-  const buttonWidth = (label: string) => 1 + widthOf(label)
-  const chatRule = Math.max(
-    1,
-    e.props.bodyColumns -
-      2 -
-      widthOf(' ── chat ') -
-      widthOf(newer) -
-      widthOf(chatCount) -
-      (hasOlder ? buttonWidth(OLDER) : 0) -
-      (hasNewer ? buttonWidth(LATEST) : 0),
-  )
+  const treeAll = await read($, treeAtom)
+  const shownNames = new Set(board.agents.map(agent => agent.name))
+  const tree = treeAll.dir === dir ? treeAll : null
+  const lines =
+    tree === null
+      ? []
+      : treeLines(tree, shownNames, Math.max(3, Math.floor(e.props.scroll.bodyRows / 2) - 2))
+  const treeRule = Math.max(1, e.props.bodyColumns - 2 - widthOf(' ── branches '))
   const { working, needs, done } = board.counts
   const title =
     board.project === '' ? 'orchestrator' : `${board.project} · orchestrator`
@@ -781,57 +906,25 @@ export async function drawBoard(
         )}
         {board.agents.map(agentBlock)}
       </Box>
-      {board.chat.length > 0 && (
+      {lines.length > 0 && (
         <Box flexDirection="column" marginTop={1} paddingRight={1}>
-          <Box flexDirection="row" gap={1}>
-            <Text>
-              <Text color={LINE}> ──</Text>
-              <Text weight="bold" color={BLUE}>
-                {' chat '}
-              </Text>
-              <Text color={LINE}>{'─'.repeat(chatRule)}</Text>
-              <Text color={YELLOW}>{newer}</Text>
-              <Text color={DIM}>{chatCount}</Text>
+          <Text>
+            <Text color={LINE}> ──</Text>
+            <Text weight="bold" color={BLUE}>
+              {' branches '}
             </Text>
-            {hasOlder && (
-              <Button
-                key="chat-older"
-                label="Older"
-                plain
-                onPress={() => pageChat($, dir, chat.length)}
-              >
-                <Text dimColor>{OLDER}</Text>
-              </Button>
-            )}
-            {hasNewer && (
-              <Button
-                key="chat-latest"
-                label="Latest"
-                plain
-                onPress={() => pageChat($, dir, null)}
-              >
-                <Text dimColor>{LATEST}</Text>
-              </Button>
-            )}
-          </Box>
-          {chat.map(line => (
-            <Box flexDirection="row">
-              <Box flexShrink={0}>
-                <Text>
-                  <Text color={DIM}> {line.at}</Text>
-                  <Text>  </Text>
-                  <Text weight="bold" color={colorOf(line.from)}>
-                    {padTo(line.from, fromWidth)}
+            <Text color={LINE}>{'─'.repeat(treeRule)}</Text>
+          </Text>
+          {lines.map((line, i) => (
+            <Box key={`tree\n${i}`} paddingLeft={1}>
+              <Text wrap="truncate-end">
+                {line.parts.map(part => (
+                  <Text color={part.color} weight={part.isBold ? 'bold' : undefined}>
+                    {part.text}
                   </Text>
-                  <Text color={colorOf(line.to)}>
-                    {'  @'}
-                    {padTo(line.to, toWidth)}{' '}
-                  </Text>
-                </Text>
-              </Box>
-              <Box flexGrow={1} flexShrink={1}>
-                <Text color={FG}>{line.msg}</Text>
-              </Box>
+                ))}
+                {line.subject !== undefined && <Text color={FG}>{line.subject}</Text>}
+              </Text>
             </Box>
           ))}
         </Box>

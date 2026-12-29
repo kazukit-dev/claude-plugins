@@ -108,7 +108,7 @@ function standIn(on: On, files: Record<string, string>, run: Run = () => null) {
 
 const words = (text: string | undefined) => text?.replace(/\s+/g, ' ').trim()
 
-test('状況表に名前・工程・番号つきの別件・やり取りを出す', async ($, on) => {
+test('状況表に名前・工程・番号つきの別件を出す', async ($, on) => {
   const clock = mock.clock(on)
   standIn(
     on,
@@ -117,8 +117,6 @@ test('状況表に名前・工程・番号つきの別件・やり取りを出�
       [`${DIR}/ui.status`]: '実装中\n',
       [`${DIR}/ui.issues`]:
         '- [ ] 型の定義が古い\nメモ\n- [x] README の誤字\n- [ ] ログが多すぎる\n',
-      [`${DIR}/chat`]:
-        '10:00\thub\tui\t依頼を送った\n10:05\tui\thub\tPR を作った\n壊れた行\n',
     },
     argv => (argv[0] === 'git' ? '/work/shop\n' : null),
   )
@@ -137,14 +135,6 @@ test('状況表に名前・工程・番号つきの別件・やり取りを出�
   const texts = await ui.findAll({ type: 'Text', text: /^(型の定義が古い|ログが多すぎる|README の誤字)$/ })
   expect(texts.map(t => t.text)).toEqual(['型の定義が古い', 'ログが多すぎる', 'README の誤字'])
   expect(await ui.find({ type: 'Button', key: 'fix\nui\n3' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /chat.*2件/ })).toBeDefined()
-  const senders = await ui.findAll({ type: 'Text', text: /^\s*\d\d:\d\d\s.*@/ })
-  expect(senders.map(line => words(line.text))).toEqual([
-    '10:00 hub @ui',
-    '10:05 ui @hub',
-  ])
-  expect(await ui.find({ type: 'Text', text: /^依頼を送った$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^PR を作った$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -654,9 +644,6 @@ const SHORT_PANE = {
   props: { ...PANE.props, scroll: { offset: 0, bodyRows: 24 } },
 } as const
 
-const requests = (from: number, to: number) =>
-  Array.from({ length: to - from + 1 }, (_, i) => `10:00\thub\tui\t依頼${from + i}\n`).join('')
-
 function scrollingPart(node: unknown): unknown {
   if (node === null || typeof node !== 'object') return undefined
   const { props } = node as { props?: { overflowY?: unknown } }
@@ -678,77 +665,344 @@ function hoversIn(node: unknown): Hovered[] {
   return [{ text, hover }, ...below]
 }
 
-const shownRequests = async (ui: { findAll: (q: { type: string; text: RegExp }) => Promise<{ text: string }[]> }) =>
-  (await ui.findAll({ type: 'Text', text: /^依頼\d+$/ })).map(m => m.text)
+type Commit = { hash: string; subject: string }
+type Fork = { base: string; commits: Commit[] }
+type Side = { subject: string; mergedAt?: string }
 
-test('やり取りはエージェントの一覧の下に固定し、ペインの高さに合わせて最新の数件を出す', async ($, on) => {
+const commit = (hash: string, subject = `${hash} の変更`): Commit => ({ hash, subject })
+const commits = (prefix: string, count: number): Commit[] =>
+  Array.from({ length: count }, (_, i) => commit(`${prefix}${count - i}`, `step ${count - i}`))
+
+function repo(trunk: Commit[], forks: Record<string, Fork>, side: Record<string, Side> = {}): Run {
+  const line = (c: Commit) => `${c.hash}\t${c.subject}`
+  return argv => {
+    if (argv[0] !== 'git') return null
+    if (argv.includes('--show-toplevel')) return '/work/shop\n'
+    const ref = argv.find(arg => /refs\/heads\/(?!main$)/.test(arg))
+    const fork = forks[ref?.split('refs/heads/').at(-1) ?? '']
+    const max = Number(argv.find(arg => arg.startsWith('--max-count='))?.split('=')[1] ?? Infinity)
+    if (argv.includes('--first-parent') && argv.includes('log')) {
+      return trunk.slice(0, max).map(c => `${c.hash}-full\t${line(c)}\n`).join('')
+    }
+    if (argv.includes('--ancestry-path')) {
+      const base = argv.find(arg => arg.endsWith('-full..refs/heads/main'))?.split('-full')[0] ?? ''
+      const at = side[base]?.mergedAt
+
+      return at === undefined ? '' : `${at}-full\n`
+    }
+    if (argv.includes('-1')) {
+      const base = (argv.at(-1) ?? '').replace(/-full$/, '')
+      const found = side[base]
+
+      return found === undefined ? null : `${base}\t${found.subject}\n`
+    }
+    if (fork === undefined) return null
+    if (argv.includes('merge-base')) return `${fork.base}-full\n`
+    if (argv.includes('rev-list')) return `${fork.commits.length}\n`
+    if (argv.includes('log')) return fork.commits.slice(0, max).map(c => `${line(c)}\n`).join('')
+
+    return null
+  }
+}
+
+type Finder = { find: (q: { type: string; key: string }) => Promise<{ text: string } | undefined> }
+
+async function treeShown(ui: Finder): Promise<string[]> {
+  const shown: string[] = []
+  for (;;) {
+    const found = await ui.find({ type: 'Box', key: `tree\n${shown.length}` })
+    if (found === undefined) return shown
+    shown.push(found.text)
+  }
+}
+
+const TRUNK = [
+  commit('m5', 'chore: 依存を更新'),
+  commit('m4'),
+  commit('m3', 'fix: 型を直す'),
+  commit('m2'),
+  commit('m1'),
+]
+
+test('各ワーカーのブランチを、main の分岐点から枝として新しい順に描く', async ($, on) => {
   const clock = mock.clock(on)
-  standIn(on, {
-    [`${DIR}/order`]: 'ui\n',
-    [`${DIR}/ui.status`]: '実装中\n',
-    [`${DIR}/chat`]: requests(1, 20),
-  })
+  standIn(
+    on,
+    {
+      [`${DIR}/order`]: 'b\nc\na\n',
+      [`${DIR}/a.status`]: '実装中\n',
+      [`${DIR}/b.status`]: '実装中\n',
+      [`${DIR}/c.status`]: '実装中\n',
+    },
+    repo(TRUNK, {
+      'worktree-a': { base: 'm5', commits: commits('a', 1) },
+      'worktree-b': { base: 'm3', commits: commits('b', 7) },
+      'worktree-c': { base: 'm3', commits: [] },
+    }),
+  )
 
   await $.session.start(START)
   await $.command.run(board(DIR))
   await clock.settle()
-  const ui = await $.ui.mount(SHORT_PANE)
+  const ui = await $.ui.mount(PANE)
 
-  expect(await shownRequests(ui)).toEqual([
-    '依頼13', '依頼14', '依頼15', '依頼16', '依頼17', '依頼18', '依頼19', '依頼20',
+  expect(await treeShown(ui)).toEqual([
+    '● m5 (main) chore: 依存を更新',
+    '│ ╭─ worktree-a  +1',
+    '│ ● a1 step 1',
+    '├─╯',
+    '┊ … 1 commits',
+    '│ ╭─ worktree-b  +7',
+    '│ ● b7 step 7',
+    '│ ● b6 step 6',
+    '│ ● b5 step 5',
+    '│ ● b4 step 4',
+    '│ ● b3 step 3',
+    '│ ┊ ほか 2 commits',
+    '├─╯',
+    '│ ╭─ worktree-c  +0',
+    '│ ┊ まだコミットなし',
+    '●─╯ m3 fix: 型を直す',
   ])
-  expect(await ui.find({ type: 'Text', text: /chat.*20件/ })).toBeDefined()
   const scrolling = JSON.stringify(scrollingPart(await ui.drawn()))
   expect(scrolling).toContain('実装中')
-  expect(scrolling).not.toContain('依頼')
+  expect(scrolling).not.toContain('worktree-a')
   await ui.unmount()
 })
 
-test('▲ で古いやり取りへさかのぼり、▼ で最新に戻る', async ($, on) => {
+test('ブランチ名がワーカー名と違うときは、見出しにワーカー名を添える', async ($, on) => {
   const clock = mock.clock(on)
-  standIn(on, { [`${DIR}/order`]: 'ui\n', [`${DIR}/chat`]: requests(1, 20) })
+  const tree = repo(TRUNK, { 'feat-login': { base: 'm4', commits: commits('f', 1) } })
+  standIn(on, { [`${DIR}/order`]: 'ui\n', [`${DIR}/ui.status`]: '実装中\n' }, argv =>
+    argv.includes('--show-current') ? 'feat-login\n' : tree(argv),
+  )
+  on('fs.exists', (_, e) => ({ value: e.path === '/work/shop/.claude/worktrees/ui' }))
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  const ui = await $.ui.mount(PANE)
+
+  expect(await treeShown(ui)).toContain('│ ╭─ feat-login [ui]  +1')
+  await ui.unmount()
+})
+
+test('枝の欄に収まらない古い分岐は省き、省いた本数を出す', async ($, on) => {
+  const clock = mock.clock(on)
+  standIn(
+    on,
+    {
+      [`${DIR}/order`]: 'a\nb\nc\n',
+      [`${DIR}/a.status`]: '実装中\n',
+      [`${DIR}/b.status`]: '実装中\n',
+      [`${DIR}/c.status`]: '実装中\n',
+    },
+    repo(TRUNK, {
+      'worktree-a': { base: 'm5', commits: commits('a', 5) },
+      'worktree-b': { base: 'm3', commits: commits('b', 5) },
+      'worktree-c': { base: 'm1', commits: commits('c', 5) },
+    }),
+  )
 
   await $.session.start(START)
   await $.command.run(board(DIR))
   await clock.settle()
   const ui = await $.ui.mount(SHORT_PANE)
-  expect(await ui.find({ type: 'Button', key: 'chat-latest' })).toBeUndefined()
 
-  await ui.press({ key: 'chat-older' })
-  expect((await shownRequests(ui))[0]).toBe('依頼5')
-  expect((await shownRequests(ui)).at(-1)).toBe('依頼12')
-  expect(await ui.find({ type: 'Text', text: /↓ 8件新しい/ })).toBeDefined()
-
-  await ui.press({ key: 'chat-older' })
-  expect((await shownRequests(ui))[0]).toBe('依頼1')
-  expect(await ui.find({ type: 'Button', key: 'chat-older' })).toBeUndefined()
-
-  await ui.press({ key: 'chat-latest' })
-  expect((await shownRequests(ui)).at(-1)).toBe('依頼20')
-  expect(await ui.find({ type: 'Text', text: /新しい/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Button', key: 'chat-latest' })).toBeUndefined()
+  const shown = await treeShown(ui)
+  expect(shown).toContain('│ ╭─ worktree-a  +5')
+  expect(shown).not.toContain('│ ╭─ worktree-b  +5')
+  expect(shown.at(-1)).toBe('┊ 古い分岐の 2 本は省略')
   await ui.unmount()
 })
 
-test('さかのぼっているあいだに新しいやり取りが届いても、表示の範囲をずらさない', async ($, on) => {
+test('最新の分岐だけでも枝の欄に収まらなければ、収まる行まで描いて残りの行数を出す', async ($, on) => {
   const clock = mock.clock(on)
-  const files: Record<string, string> = {
-    [`${DIR}/order`]: 'ui\n',
-    [`${DIR}/chat`]: requests(1, 20),
-  }
-  standIn(on, files)
+  standIn(
+    on,
+    { [`${DIR}/order`]: 'a\n', [`${DIR}/a.status`]: '実装中\n' },
+    repo(TRUNK, { 'worktree-a': { base: 'm5', commits: commits('a', 5) } }),
+  )
 
   await $.session.start(START)
   await $.command.run(board(DIR))
   await clock.settle()
-  const ui = await $.ui.mount(SHORT_PANE)
-  await ui.press({ key: 'chat-older' })
-  files[`${DIR}/chat`] = requests(1, 23)
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, scroll: { offset: 0, bodyRows: 8 } } })
+
+  expect(await treeShown(ui)).toEqual([
+    '● m5 (main) chore: 依存を更新',
+    '│ ╭─ worktree-a  +5',
+    '┊ 以下 6 行は省略',
+  ])
+  await ui.unmount()
+})
+
+test('最新の分岐が収まらず古い分岐もあれば、両方の省略を出す', async ($, on) => {
+  const clock = mock.clock(on)
+  standIn(
+    on,
+    {
+      [`${DIR}/order`]: 'a\nb\n',
+      [`${DIR}/a.status`]: '実装中\n',
+      [`${DIR}/b.status`]: '実装中\n',
+    },
+    repo(TRUNK, {
+      'worktree-a': { base: 'm5', commits: commits('a', 5) },
+      'worktree-b': { base: 'm3', commits: commits('b', 1) },
+    }),
+  )
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, scroll: { offset: 0, bodyRows: 10 } } })
+
+  expect(await treeShown(ui)).toEqual([
+    '● m5 (main) chore: 依存を更新',
+    '┊ 以下 7 行は省略',
+    '┊ 古い分岐の 1 本は省略',
+  ])
+  await ui.unmount()
+})
+
+test('どのワーカーにもブランチがなければ、枝の欄を出さない', async ($, on) => {
+  const clock = mock.clock(on)
+  standIn(on, { [`${DIR}/order`]: 'ui\n', [`${DIR}/ui.status`]: '実装中\n' }, repo(TRUNK, {}))
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  const ui = await $.ui.mount(PANE)
+
+  expect(await ui.find({ type: 'Text', text: '実装中' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /branches/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('main の first-parent にない分岐点は、それを main に取り込んだコミットにつなぐ', async ($, on) => {
+  const clock = mock.clock(on)
+  standIn(
+    on,
+    { [`${DIR}/order`]: 'a\n', [`${DIR}/a.status`]: '実装中\n' },
+    repo(
+      TRUNK,
+      { 'worktree-a': { base: 'x1', commits: commits('a', 1) } },
+      { x1: { subject: '別のブランチ', mergedAt: 'm3' } },
+    ),
+  )
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  const ui = await $.ui.mount(PANE)
+
+  expect(await treeShown(ui)).toEqual([
+    '● m5 (main) chore: 依存を更新',
+    '┊ … 1 commits',
+    '│ ╭─ worktree-a  +1',
+    '│ ● a1 step 1',
+    '●─╯ m3 fix: 型を直す',
+  ])
+  await ui.unmount()
+})
+
+test('読んだ範囲より古い分岐点は、省いた数を出さずに一番下につなぐ', async ($, on) => {
+  const clock = mock.clock(on)
+  standIn(
+    on,
+    {
+      [`${DIR}/order`]: 'a\nb\n',
+      [`${DIR}/a.status`]: '実装中\n',
+      [`${DIR}/b.status`]: '実装中\n',
+    },
+    repo(
+      TRUNK,
+      {
+        'worktree-a': { base: 'old', commits: commits('a', 1) },
+        'worktree-b': { base: 'm4', commits: commits('b', 1) },
+      },
+      { old: { subject: '古いコミット' } },
+    ),
+  )
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  const ui = await $.ui.mount(PANE)
+
+  expect(await treeShown(ui)).toEqual([
+    '● m5 (main) chore: 依存を更新',
+    '│ ╭─ worktree-b  +1',
+    '│ ● b1 step 1',
+    '●─╯ m4 m4 の変更',
+    '┊ … それより前',
+    '│ ╭─ worktree-a  +1',
+    '│ ● a1 step 1',
+    '●─╯ old 古いコミット',
+  ])
+  await ui.unmount()
+})
+
+test('git が一時的に失敗しても、前に読んだ木を出し続ける', async ($, on) => {
+  const clock = mock.clock(on)
+  const tree = repo(TRUNK, { 'worktree-a': { base: 'm5', commits: commits('a', 2) } })
+  let isDown = false
+  standIn(on, { [`${DIR}/order`]: 'a\n', [`${DIR}/a.status`]: '実装中\n' }, argv =>
+    isDown && argv.some(arg => arg.startsWith('--max-count=')) ? null : tree(argv),
+  )
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  isDown = true
   await clock.advance(3000)
+  const ui = await $.ui.mount(PANE)
 
-  expect((await shownRequests(ui))[0]).toBe('依頼5')
-  expect((await shownRequests(ui)).at(-1)).toBe('依頼12')
-  expect(await ui.find({ type: 'Text', text: /↓ 11件新しい/ })).toBeDefined()
+  expect(await treeShown(ui)).toEqual([
+    '● m5 (main) chore: 依存を更新',
+    '│ ╭─ worktree-a  +2',
+    '│ ● a2 step 2',
+    '│ ● a1 step 1',
+    '├─╯',
+  ])
+  await ui.unmount()
+})
+
+test('マージ済みで片付いたワーカーの枝は描かない', async ($, on) => {
+  const clock = mock.clock(on)
+  const prs = [
+    {
+      url: 'https://github.com/o/r/pull/1',
+      headRefName: 'worktree-a',
+      number: 1,
+      state: 'MERGED',
+      isDraft: false,
+      statusCheckRollup: [],
+    },
+  ]
+  const tree = repo(TRUNK, {
+    'worktree-a': { base: 'm4', commits: commits('a', 1) },
+    'worktree-b': { base: 'm3', commits: commits('b', 1) },
+  })
+  standIn(
+    on,
+    {
+      [`${DIR}/order`]: 'a\nb\n',
+      [`${DIR}/a.result`]: 'https://github.com/o/r/pull/1\n',
+      [`${DIR}/b.status`]: '実装中\n',
+    },
+    argv => (argv[0] === 'gh' ? JSON.stringify(prs) : tree(argv)),
+  )
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  const ui = await $.ui.mount(PANE)
+
+  const shown = await treeShown(ui)
+  expect(shown).toContain('│ ╭─ worktree-b  +1')
+  expect(shown).not.toContain('│ ╭─ worktree-a  +1')
+  expect(shown).toContain('┊ … 1 commits')
   await ui.unmount()
 })
 
