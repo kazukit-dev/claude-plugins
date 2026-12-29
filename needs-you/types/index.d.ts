@@ -43,17 +43,33 @@ export type BoardAgent = {
   activity: BoardActivity[];
 };
 
-export type BoardChat = { at: string; from: string; to: string; msg: string };
-
 export type Board = {
   project: string;
   order: string[];
   agents: BoardAgent[];
   counts: { working: number; needs: number; done: number };
-  chat: BoardChat[];
 };
 
-export type BoardChatPage = { dir: string | null; offset: number; seen: number };
+export type BoardCommit = { hash: string; subject: string };
+
+export type BoardBranch = {
+  name: string;
+  branch: string;
+  ahead: number;
+  commits: BoardCommit[];
+};
+
+export type BoardFork = {
+  at: number | null;
+  base: BoardCommit;
+  branches: BoardBranch[];
+};
+
+export type BoardTree = {
+  dir: string | null;
+  main: BoardCommit | null;
+  forks: BoardFork[];
+};
 
 export type BoardProbe = { state: string; log: BoardActivity[] };
 
@@ -88,7 +104,7 @@ declare module "claude-code" {
       prs: Shaped<BoardPrs>;
       project: Shaped<BoardProject | null>;
       sent: Shaped<BoardSent>;
-      chatPage: Shaped<BoardChatPage>;
+      tree: Shaped<BoardTree>;
       issueOpen: Shaped<BoardIssueOpen>;
     };
   }
