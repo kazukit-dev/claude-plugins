@@ -673,19 +673,30 @@ const commit = (hash: string, subject = `${hash} の変更`): Commit => ({ hash,
 const commits = (prefix: string, count: number): Commit[] =>
   Array.from({ length: count }, (_, i) => commit(`${prefix}${count - i}`, `step ${count - i}`))
 
-function repo(trunk: Commit[], forks: Record<string, Fork>, side: Record<string, Side> = {}): Run {
+function repo(
+  trunk: Commit[],
+  forks: Record<string, Fork>,
+  side: Record<string, Side> = {},
+  origin?: Commit[],
+): Run {
   const line = (c: Commit) => `${c.hash}\t${c.subject}`
+  const only = (from: Commit[], other: Commit[]) =>
+    from.filter(c => !other.some(o => o.hash === c.hash)).length
   return argv => {
     if (argv[0] !== 'git') return null
     if (argv.includes('--show-toplevel')) return '/work/shop\n'
+    if (argv.includes('--left-right')) {
+      return origin === undefined ? null : `${only(trunk, origin)}\t${only(origin, trunk)}\n`
+    }
     const ref = argv.find(arg => /refs\/heads\/(?!main$)/.test(arg))
     const fork = forks[ref?.split('refs/heads/').at(-1) ?? '']
     const max = Number(argv.find(arg => arg.startsWith('--max-count='))?.split('=')[1] ?? Infinity)
     if (argv.includes('--first-parent') && argv.includes('log')) {
-      return trunk.slice(0, max).map(c => `${c.hash}-full\t${line(c)}\n`).join('')
+      const first = argv.includes('refs/remotes/origin/main') ? origin : trunk
+      return first?.slice(0, max).map(c => `${c.hash}-full\t${line(c)}\n`).join('') ?? null
     }
     if (argv.includes('--ancestry-path')) {
-      const base = argv.find(arg => arg.endsWith('-full..refs/heads/main'))?.split('-full')[0] ?? ''
+      const base = argv.find(arg => arg.includes('-full..'))?.split('-full')[0] ?? ''
       const at = side[base]?.mergedAt
 
       return at === undefined ? '' : `${at}-full\n`
@@ -697,7 +708,11 @@ function repo(trunk: Commit[], forks: Record<string, Fork>, side: Record<string,
       return found === undefined ? null : `${base}\t${found.subject}\n`
     }
     if (fork === undefined) return null
-    if (argv.includes('merge-base')) return `${fork.base}-full\n`
+    if (argv.includes('merge-base')) {
+      const isLocal = argv.includes('refs/heads/main') && origin !== undefined
+      const isOnTrunk = trunk.some(c => c.hash === fork.base)
+      return `${isLocal && !isOnTrunk ? trunk[0]?.hash : fork.base}-full\n`
+    }
     if (argv.includes('rev-list')) return `${fork.commits.length}\n`
     if (argv.includes('log')) return fork.commits.slice(0, max).map(c => `${line(c)}\n`).join('')
 
@@ -943,6 +958,66 @@ test('読んだ範囲より古い分岐点は、省いた数を出さずに一�
   await ui.unmount()
 })
 
+test('手元の main が origin/main より遅れていれば、origin/main を幹にして各ブランチを分岐点に描く', async ($, on) => {
+  const clock = mock.clock(on)
+  standIn(
+    on,
+    {
+      [`${DIR}/order`]: 'a\nb\n',
+      [`${DIR}/a.status`]: '実装中\n',
+      [`${DIR}/b.status`]: '実装中\n',
+    },
+    repo(
+      TRUNK.slice(3),
+      {
+        'worktree-a': { base: 'm4', commits: commits('a', 1) },
+        'worktree-b': { base: 'm2', commits: commits('b', 1) },
+      },
+      {},
+      TRUNK,
+    ),
+  )
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  const ui = await $.ui.mount(PANE)
+
+  expect(await treeShown(ui)).toEqual([
+    '● m5 (origin/main) chore: 依存を更新',
+    '│ ╭─ worktree-a  +1',
+    '│ ● a1 step 1',
+    '●─╯ m4 m4 の変更',
+    '┊ … 1 commits',
+    '│ ╭─ worktree-b  +1',
+    '│ ● b1 step 1',
+    '●─╯ m2 m2 の変更',
+  ])
+  await ui.unmount()
+})
+
+test('手元の main が origin/main より先にあれば、main を幹にする', async ($, on) => {
+  const clock = mock.clock(on)
+  standIn(
+    on,
+    { [`${DIR}/order`]: 'a\n', [`${DIR}/a.status`]: '実装中\n' },
+    repo(TRUNK, { 'worktree-a': { base: 'm5', commits: commits('a', 1) } }, {}, TRUNK.slice(1)),
+  )
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  const ui = await $.ui.mount(PANE)
+
+  expect(await treeShown(ui)).toEqual([
+    '● m5 (main) chore: 依存を更新',
+    '│ ╭─ worktree-a  +1',
+    '│ ● a1 step 1',
+    '├─╯',
+  ])
+  await ui.unmount()
+})
+
 test('git が一時的に失敗しても、前に読んだ木を出し続ける', async ($, on) => {
   const clock = mock.clock(on)
   const tree = repo(TRUNK, { 'worktree-a': { base: 'm5', commits: commits('a', 2) } })
@@ -964,6 +1039,35 @@ test('git が一時的に失敗しても、前に読んだ木を出し続ける'
     '│ ● a2 step 2',
     '│ ● a1 step 1',
     '├─╯',
+  ])
+  await ui.unmount()
+})
+
+test('origin/main を幹にしたあと、main と origin/main の比較だけが失敗しても、幹と枝の位置を変えない', async ($, on) => {
+  const clock = mock.clock(on)
+  const tree = repo(
+    TRUNK.slice(3),
+    { 'worktree-a': { base: 'm4', commits: commits('a', 1) } },
+    {},
+    TRUNK,
+  )
+  let isDown = false
+  standIn(on, { [`${DIR}/order`]: 'a\n', [`${DIR}/a.status`]: '実装中\n' }, argv =>
+    isDown && argv.includes('--left-right') ? null : tree(argv),
+  )
+
+  await $.session.start(START)
+  await $.command.run(board(DIR))
+  await clock.settle()
+  isDown = true
+  await clock.advance(3000)
+  const ui = await $.ui.mount(PANE)
+
+  expect(await treeShown(ui)).toEqual([
+    '● m5 (origin/main) chore: 依存を更新',
+    '│ ╭─ worktree-a  +1',
+    '│ ● a1 step 1',
+    '●─╯ m4 m4 の変更',
   ])
   await ui.unmount()
 })

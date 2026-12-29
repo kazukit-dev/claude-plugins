@@ -68,6 +68,7 @@ export type BoardFork = {
 export type BoardTree = {
   dir: string | null;
   main: BoardCommit | null;
+  trunk: string | null;
   forks: BoardFork[];
 };
 
